@@ -7,7 +7,9 @@ fake distribution has that night. What matters: a broken image never stays, noth
 build that failed isn't tried again, a container still on its upstream image fails the run, and the rollback rehearsal
 proves the checks. Made-up values only.
 """
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -505,6 +507,17 @@ class Nights(Case):
                                (["/a", "/a/c.yaml", "a", "web", None], False)):
                 self.assertEqual(ip.compose_up("web1", where=where), (True, ""))
                 self.assertEqual("--env-file" in ran[-1], had)
+
+    def test_an_image_cant_name_the_compose_files(self):
+        """Its labels are its container's too, and root would run compose on a file the container itself wrote."""
+        for text in (ip.dockerfile(UP, "x", "apk", "101", "sha256:1"),
+                     ip.PLAIN.format(base="x", label=ip.LABEL, upstream=UP, digest="d", no_paths=ip.NO_PATHS)):
+            label = next(x for x in text.splitlines() if x.startswith("LABEL"))
+            for k in ("working_dir", "config_files", "environment_file"):
+                self.assertIn(f'com.docker.compose.project.{k}=""', label)
+        c = {"Config": {"Labels": {f"com.docker.compose.{k}": "" for k in ("project.working_dir", "project.config_files")}}}
+        with mock.patch.object(ip, "inspect", lambda name: c), mock.patch.object(ip, "run", side_effect=AssertionError):
+            self.assertEqual(ip.compose_up("web1"), (False, "not a compose container"))
 
     def test_broken_image_goes_back_and_isnt_tried_again(self):
         old = self.first()
@@ -1219,6 +1232,18 @@ class DbCase(Entries):
 
     def backups(self):
         return sorted((self.tmp / "backups").glob("*/*/app.db"))
+
+    def test_a_database_that_is_a_link_isnt_followed(self):
+        """The app can write in its own folder: root would copy whatever file of the host's it points at."""
+        out = self.tmp / "out"
+        out.mkdir()
+        for link in (self.file, self.file.parent, pathlib.Path(str(self.file) + "-wal")):
+            with mock.patch.object(ip.os.path, "islink", lambda p, link=link: str(p) == str(link)):
+                with self.assertRaisesRegex(ip.NoBackup, "is a link"):
+                    ip.copy_sqlite(str(self.file), str(out))
+            self.assertEqual(list(out.iterdir()), [])
+        ip.copy_sqlite(str(self.file), str(out))
+        self.assertEqual(self.value(out / "app.db"), "from version 1")
 
     def migrate(self, crashes=True, version="2"):
         """A release that rewrites the database as it starts, then crashes (or not)."""
@@ -2168,7 +2193,7 @@ class Main(Case):
             self.assertFalse(set(seen) & set(conf["coverage"][host]["others"]))
 
 
-class Settings(unittest.TestCase):
+class KeepSettings(unittest.TestCase):
     NAMES = ("LABEL", "TIMER", "TIMEZONE", "RUNBOOK", "DOCS", "ROOM_LEFT", "KEEP_BACKUPS", "AUTOHEAL", "PRUNE")
 
     def setUp(self):
@@ -2176,6 +2201,9 @@ class Settings(unittest.TestCase):
             p = mock.patch.object(ip, n, getattr(ip, n))
             p.start()
             self.addCleanup(p.stop)
+
+
+class Settings(KeepSettings):
 
     def test_none_changes_nothing(self):
         before = [getattr(ip, n) for n in self.NAMES]
@@ -2196,9 +2224,61 @@ class Settings(unittest.TestCase):
 
     def test_a_wrong_one_is_refused(self):
         for bad in ({"tiemr": "05:30"}, {"timer": "5am"}, {"timer": "05:30\nExecStart=x"}, {"label": 'a" b="c'},
-                    {"timezone": "x\ny"}, {"keep_backups": 0}, {"keep_backups": "3"}):
+                    {"timezone": "x\ny"}, {"keep_backups": 0}, {"keep_backups": "3"}, {"keep_backups": True},
+                    {"keep_free_gb": -1}, {"keep_free_gb": True}, {"keep_free_gb": "20"}, {"keep_free_gb": float("nan")},
+                    {"keep_free_gb": float("inf")}, {"prune": "false"}, {"timer": 530}, {"docs": "x\nExecStart=y"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 ip.use_settings({"settings": bad}, "box")
+
+
+class Install(KeepSettings):
+    """On paths of its own. The real systemd's part is a run by hand: see tests/drill.py for the rest."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ip-install."))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.conf, self.ran, self.fails = self.tmp / "lib" / "image_patch.json", [], ()
+        for name, value in (("CONF", str(self.conf)), ("HERE", str(self.tmp)), ("PROGRAM", str(self.tmp / "image-patch")),
+                            ("UNITS", str(self.tmp)), ("run", self.run_fake)):
+            p = mock.patch.object(ip, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        (self.tmp / "image_patch.json").write_text('{"hosts": {}, "settings": {"timer": "04:10"}}', encoding="utf-8")
+
+    def run_fake(self, cmd, *_, **__):
+        self.ran.append(cmd)
+        return (1 if any(w in cmd for w in self.fails) else 0), "", "no"
+
+    def install(self, *a):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            code = ip.install("box", *a)
+        return code, said.getvalue()
+
+    def test_a_first_install_then_an_update_keeps_the_installed_list(self):
+        self.assertEqual(self.install()[0], 0)
+        self.assertIn("OnCalendar=*-*-* 04:10:00\n", (self.tmp / "image-patch.timer").read_text(encoding="utf-8"))
+        mine = '{"hosts": {"box": {}}}'
+        self.conf.write_text(mine, encoding="utf-8")
+        self.assertEqual(self.install()[0], 0)
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), mine)
+        self.assertEqual(self.install(str(self.tmp / "image_patch.json"))[0], 0)          # asked for by name
+        self.assertIn("04:10", self.conf.read_text(encoding="utf-8"))
+
+    def test_nothing_is_replaced_by_a_bad_list_or_time(self):
+        self.fails = ("calendar",)
+        self.assertEqual(self.install()[0], 3)
+        (self.tmp / "image_patch.json").write_text("[]", encoding="utf-8")
+        self.fails = ()
+        self.assertEqual(self.install()[0], 3)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["image_patch.json"])
+
+    def test_systemd_saying_no_is_a_failure(self):
+        for word in ("daemon-reload", "enable", "restart"):
+            self.fails = (word,)
+            code, said = self.install()
+            self.assertEqual(code, 3, word)
+            self.assertIn("failed: no", said)
 
 
 class Tidy(Case):

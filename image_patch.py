@@ -70,6 +70,7 @@ import hashlib
 import http.client
 import json
 import os
+import pathlib
 import re
 import shutil
 import socket
@@ -84,6 +85,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONF = "/usr/local/lib/image-patch/image_patch.json"
+PROGRAM, UNITS = "/usr/local/sbin/image-patch", "/etc/systemd/system"
 STATE = "/var/lib/image-patch/state.json"
 LOG = "/var/log/image-patch.log"
 LOCK = "/run/image-patch.lock"
@@ -118,16 +120,20 @@ UPGRADE = {
             f"apt-get -y -qq {APT_NET} -o Dpkg::Options::=--force-confold upgrade && rm -rf /var/lib/apt/lists/* && "
             "mkdir -p {d} && " + PKG_LIST["apt"].replace("{", "{{").replace("}", "}}") + " > {f}"),
 }
+# Where a container's compose project is, compose_of() reads from its labels, and a container has its image's labels too
+# where compose sets none. An image could so name a file its own container wrote, for root to run. Blank here, they are
+# compose's or nothing.
+NO_PATHS = "".join(f' com.docker.compose.project.{k}=""' for k in ("working_dir", "config_files", "environment_file"))
 DOCKERFILE = """FROM {base}
 USER root
 ARG PATCH_DAY
 RUN {upgrade}
-{user}LABEL {label}="1" {label}.upstream="{upstream}" {label}.digest="{digest}"
+{user}LABEL {label}="1" {label}.upstream="{upstream}" {label}.digest="{digest}"{no_paths}
 """
 # The upstream image as it is, when its own packages are already the newest (2b): no RUN, so no layer and the same
 # filesystem as the publisher's; only the labels, which tell a scanner what it really is, and .plain.
 PLAIN = """FROM {base}
-LABEL {label}="1" {label}.upstream="{upstream}" {label}.digest="{digest}" {label}.plain="1"
+LABEL {label}="1" {label}.upstream="{upstream}" {label}.digest="{digest}" {label}.plain="1"{no_paths}
 """
 REHEARSAL = 'FROM {image}\nENTRYPOINT ["/bin/sh", "-c", "exit 3"]\nCMD []\nHEALTHCHECK NONE\n'
 
@@ -216,6 +222,8 @@ def load(path, default=None):
 def use_settings(conf, host):
     """The config's "settings", over the defaults above. "hosts" in it: the same keys again, for one host only."""
     global LABEL, TIMER, TIMEZONE, RUNBOOK, DOCS, ROOM_LEFT, KEEP_BACKUPS, AUTOHEAL, PRUNE
+    if not isinstance(conf, dict):
+        raise ValueError("the list must be an object: {\"hosts\": ...}")
     s = dict(conf.get("settings") or {})
     s.update((s.pop("hosts", None) or {}).get(host) or {})
     unknown = set(s) - {"label", "timer", "timezone", "runbook", "docs", "keep_free_gb", "keep_backups", "autoheal", "prune"}
@@ -224,8 +232,15 @@ def use_settings(conf, host):
     LABEL, TIMER, TIMEZONE = s.get("label", LABEL), s.get("timer", TIMER), s.get("timezone", TIMEZONE)
     PRUNE = s.get("prune", PRUNE) is True
     RUNBOOK, DOCS, AUTOHEAL = s.get("runbook", RUNBOOK), s.get("docs", DOCS), s.get("autoheal", AUTOHEAL)
-    ROOM_LEFT, KEEP_BACKUPS = s.get("keep_free_gb", ROOM_LEFT / 1e9) * 1e9, s.get("keep_backups", KEEP_BACKUPS)
-    if not re.fullmatch(r"[a-z0-9]+([.-][a-z0-9]+)*", LABEL) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", TIMER) \
+    free, KEEP_BACKUPS = s.get("keep_free_gb", ROOM_LEFT / 1e9), s.get("keep_backups", KEEP_BACKUPS)
+    if type(free) not in (int, float) or not 0 <= free < 1e6:       # NaN fails this too
+        raise ValueError("settings: keep_free_gb must be a number, 0 or more")
+    ROOM_LEFT = free * 1e9
+    if type(s.get("prune", False)) is not bool:
+        raise ValueError("settings: prune must be true or false")
+    if not all(isinstance(x, str) for x in (LABEL, TIMER, TIMEZONE, RUNBOOK, DOCS, AUTOHEAL)):
+        raise ValueError("settings: label, timer, timezone, runbook, docs and autoheal must be text")
+    if "\n" in DOCS or not re.fullmatch(r"[a-z0-9]+([.-][a-z0-9]+)*", LABEL) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", TIMER) \
             or not re.fullmatch(r"[\w+/-]*", TIMEZONE):
         raise ValueError("settings: label, timer (HH:MM) or timezone isn't one")
     if type(KEEP_BACKUPS) is not int or KEEP_BACKUPS < 1:
@@ -484,7 +499,7 @@ def config_user(ref):
 def dockerfile(upstream, base, pm, user, digest):
     d, f = os.path.dirname(PKGS), PKGS
     return DOCKERFILE.format(base=base, upgrade=UPGRADE[pm].format(d=d, f=f),
-                             user=f"USER {user}\n" if user else "", label=LABEL, upstream=upstream, digest=digest)
+                             user=f"USER {user}\n" if user else "", label=LABEL, upstream=upstream, digest=digest, no_paths=NO_PATHS)
 
 
 def build(upstream, base, pm, user, digest, tag, day):
@@ -523,7 +538,7 @@ def build_plain(upstream, base, digest, tag):
     tmp = tempfile.mkdtemp(prefix="image-patch.")
     try:
         with open(os.path.join(tmp, "Dockerfile"), "w", encoding="utf-8") as f:
-            f.write(PLAIN.format(base=base, label=LABEL, upstream=upstream, digest=digest))
+            f.write(PLAIN.format(base=base, label=LABEL, upstream=upstream, digest=digest, no_paths=NO_PATHS))
         rc, out, err = run(["docker", "build", "-q", "-t", tag, tmp], 300)
         return rc == 0, why_failed(err or out)
     finally:
@@ -1475,7 +1490,11 @@ def read_from_file(cmd, path, timeout=3600):
 
 
 def copy_sqlite(src, folder):
-    """A consistent copy of a live SQLite file through its own backup API, read back whole."""
+    """A consistent copy of a live SQLite file through its own backup API, read back whole. Never through a link: the
+    app can write in that folder, and root would follow it to any file of the host's."""
+    links = [p for p in (src, src + "-wal", src + "-journal", *map(str, pathlib.PurePath(src).parents)) if os.path.islink(p)]
+    if links:
+        raise NoBackup(f"{links[0]} is a link: name the real file in the list")
     if not os.path.isfile(src):
         raise NoBackup(f"{src}: no such file")
     dst = os.path.join(folder, os.path.basename(src))
@@ -1791,12 +1810,16 @@ def busy(locks=("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock")):
 
 
 
+def calendar():
+    return f"*-*-* {TIMER}:00" + (" " + TIMEZONE if TIMEZONE else "")
+
+
 def timer_unit():
     return f"""[Unit]
 Description=Nightly container updates (image-patch), {TIMER} {TIMEZONE or "local time"}
 
 [Timer]
-OnCalendar=*-*-* {TIMER}:00{" " + TIMEZONE if TIMEZONE else ""}
+OnCalendar={calendar()}
 Persistent=false
 
 [Install]
@@ -1805,23 +1828,29 @@ WantedBy=timers.target
 
 
 def install(host, config=None):
-    """This file, the list (config, or the image_patch.json beside this file, or the one installed before), the timer."""
-    source = config or os.path.join(HERE, "image_patch.json")
-    if not config and not os.path.exists(source):
-        source = CONF
+    """This file, the list (config, or the one installed before, or on a first install the image_patch.json beside this
+    file), the timer. Nothing is replaced until the list and the time are known to be good."""
+    source = config or (CONF if os.path.exists(CONF) else os.path.join(HERE, "image_patch.json"))
     try:
         use_settings(load(source), host)
     except (OSError, ValueError) as e:
         print(f"not installed: {source}: {type(e).__name__}: {e}")
         return 3
+    if run(["systemd-analyze", "calendar", calendar()], 60)[0]:
+        print(f"not installed: {source}: systemd doesn't know the time {calendar()!r}")
+        return 3
+    os.umask(0o022)
     os.makedirs(os.path.dirname(CONF), exist_ok=True)
-    if os.path.abspath(__file__) != "/usr/local/sbin/image-patch":
-        shutil.copy(os.path.abspath(__file__), "/usr/local/sbin/image-patch")
-    os.chmod("/usr/local/sbin/image-patch", 0o755)
+    if os.path.abspath(__file__) != PROGRAM:
+        shutil.copy(os.path.abspath(__file__), PROGRAM)
+    os.chmod(PROGRAM, 0o755)
     if os.path.abspath(source) != CONF:
-        shutil.copy(source, CONF)
-    os.chmod(CONF, 0o644)
-    with open("/etc/systemd/system/image-patch.service", "w") as f:
+        with open(source, "rb") as a, open(CONF + ".new", "wb", opener=lambda p, f: os.open(p, f, 0o600)) as b:
+            b.write(a.read())
+        os.replace(CONF + ".new", CONF)
+    os.chmod(CONF, 0o600)                           # root's alone: a probe can hold a login
+    print(f"list: {CONF}" + ("" if os.path.abspath(source) == CONF else f", from {source}"))
+    with open(os.path.join(UNITS, "image-patch.service"), "w") as f:
         f.write("""[Unit]
 Description=Update the listed containers, check them, put back what broke
 Documentation=""" + DOCS + """
@@ -1831,15 +1860,18 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/image-patch
+ExecStart=""" + PROGRAM + """
 TimeoutStartSec=""" + str(TIME_LIMIT) + """min
 """)
-    with open("/etc/systemd/system/image-patch.timer", "w") as f:
+    with open(os.path.join(UNITS, "image-patch.timer"), "w") as f:
         f.write(timer_unit())
-    run(["systemctl", "daemon-reload"], 60)
-    rc, _, err = run(["systemctl", "enable", "--now", "image-patch.timer"], 60)
-    print(run(["systemctl", "list-timers", "image-patch.timer", "--no-legend"], 60)[1].strip() or err)
-    return rc
+    for cmd in (["daemon-reload"], ["enable", "image-patch.timer"], ["restart", "image-patch.timer"]):
+        rc, _, err = run(["systemctl", *cmd], 60)
+        if rc:
+            print(f"systemctl {' '.join(cmd)} failed: {err.strip()[-300:]}")
+            return 3
+    print(run(["systemctl", "list-timers", "image-patch.timer", "--no-legend"], 60)[1].strip())
+    return 0
 
 
 def main(argv=None):

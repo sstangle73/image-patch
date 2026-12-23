@@ -6,7 +6,7 @@ Keeps the Docker Compose apps on your server up to date, checks that each one st
 
 [Watchtower](https://github.com/containrrr/watchtower) and its forks pull a new image, recreate the container and move on. That's fine until a release is broken, or changes your database and then fails. image-patch does the same job with the parts around it:
 
-- **It checks.** After an update the container must be running, stay up, pass its own health check, and answer any address you list. If it doesn't, the old image goes back, and that release is never tried again. The next one is.
+- **It checks.** After an update the container must be running, stay up, pass its own health check if it has one, and answer any address you list. (An image whose check allows itself more than 15 minutes to start passes by staying up that long, so give that one an address too.) If it doesn't, the old image goes back, and that release is never tried again. The next one is.
 - **It respects databases.** An app that changes its database on a new release is backed up first (SQLite, Postgres or MongoDB), and the backup is read back before anything starts. No good backup, no update. If the new release fails, it's left alone and you're told, because old code on a changed database is how data gets lost.
 - **It patches between releases.** Publishers can take weeks to rebuild an image after Debian or Alpine fixes a hole. image-patch can add those fixes itself every night, and drops its extra layer once the publisher catches up.
 - **It says what it doesn't cover.** A container that isn't on its list is named, and can fail the run, so a forgotten app isn't silently never updated.
@@ -16,12 +16,14 @@ It's one Python file with no dependencies, run by a systemd timer. No container 
 
 ## What you need
 
-- Linux with systemd, Python 3.9 or newer, and root.
+- Linux with systemd, Python 3.9 or newer, and root (`sudo` below).
 - Docker with the **containerd image store** (the default on new installs since Docker 29; `docker info` shows `driver-type: io.containerd.snapshotter.v1`). On the older store it stops and says so.
-- Containers started with `docker compose`. Anything else is left alone.
+- The compose plugin (`docker compose version` answers), and containers started with it. Anything else is left alone.
 - Only one updater per container: turn Watchtower off for the ones you move.
 
 ## Start with one app
+
+The example is a [Kiwix](https://github.com/kiwix/kiwix-tools) page you already run: a container named `kiwix`, on the image `ghcr.io/kiwix/kiwix-serve:latest`, answering on port 8084. Put your own app's container name, image and address in their places. Pick one with no database.
 
 1. **Get it and write a list.** `myhost` must be the machine's short hostname (`hostname -s`).
 
@@ -43,7 +45,7 @@ It's one Python file with no dependencies, run by a systemd timer. No container 
    sudo python3 image_patch.py --install
    ```
 
-   This puts the program in `/usr/local/sbin/image-patch`, the list in `/usr/local/lib/image-patch/image_patch.json`, and starts a timer for 05:30.
+   This puts the program in `/usr/local/sbin/image-patch`, the list in `/usr/local/lib/image-patch/image_patch.json`, and starts a timer for 05:30. **From here on the installed list is the one that counts:** edit that one. To update the program later, `git pull` and run `--install` again: it keeps your list, unless you name another with `--config`.
 
 2. **Make the first image.** This touches no container, and it uses the release you already run:
 
@@ -80,7 +82,7 @@ Add the rest a few at a time, and the ones with databases last.
 |---|---|
 | `containers` | the containers that run it (required) |
 | `layer` | `false`: the publisher's image exactly as it is. The default, `true`, adds the distribution's own updates every night (`apk` or `apt-get upgrade`) |
-| `database` | what to back up before a new release: `{"sqlite": ["/path/on/the/host.db"]}`, `{"postgres": {"container": "...", "db": "..."}}` or `{"mongo": {"container": "..."}}`. The Postgres and MongoDB logins are read from the usual variables inside the container |
+| `database` | what to back up before a new release: `{"sqlite": ["/path/on/the/host.db"]}` (the real file: a link is refused), `{"postgres": {"container": "...", "db": "..."}}` or `{"mongo": {"container": "..."}}`. The Postgres and MongoDB logins are read from the usual variables inside the container |
 | `wait` | how long to wait for a release that changes the database, in seconds (1800) |
 | `probes` | checks from outside, per container: `{"url": "...", "expect": "text", "status": [200, 401]}`, `{"cmd": ["..."]}` or `{"container": "an app that uses this one"}` |
 | `group` | images with the same word are updated and judged together |
@@ -89,6 +91,8 @@ Add the rest a few at a time, and the ones with databases last.
 
 **Coverage:** under `coverage`, name each machine's other containers and what updates them. `"mode": "report"` only logs the ones nobody named; `"enforce"` makes the run fail.
 
+**The list can hold secrets** (a login in a probe's address, for example), so only root can read the installed one. Look after your own copy the same way.
+
 **Settings** (all optional), under `settings`:
 
 | Key | Default | Meaning |
@@ -96,7 +100,7 @@ Add the rest a few at a time, and the ones with databases last.
 | `timer`, `timezone` | `05:30`, the machine's own | when it runs. Pick a time after the machine's automatic reboots. Run `--install` again after changing it |
 | `keep_free_gb` | `20` | an update that could leave less than this free isn't started |
 | `keep_backups` | `3` | database backups kept per app |
-| `prune` | `false` | after each run, delete **every** untagged image and old build cache on the machine, not just its own. Without it, clean up yourself now and then |
+| `prune` | `false` | after each run, delete **every** untagged image no container uses, all build cache over a week old, and then the least used until 10 GB is left. That's the whole machine's, not just its own. Without it, clean up yourself now and then |
 | `label` | `io.image-patch` | the prefix of the labels on its images (`.upstream`, `.digest`), which say what each one really is |
 | `runbook`, `docs` | this README | what a failure's log line and the systemd unit point to |
 | `autoheal` | `/usr/local/sbin/docker-autoheal` | see [Unhealthy containers](#unhealthy-containers) |
@@ -149,9 +153,17 @@ Exit 7 means a person decides. The log line names the app, its backup and its la
 1. **Look first.** A slow migration can finish late. If the app gets well, the next run sees it and carries on. Going back loses whatever was added since the update.
 2. **Stop the app's containers** (`docker compose stop <service>`), but leave a Postgres or MongoDB container running. Check that they stay stopped.
 3. **Put the backup back.** It's in `/var/lib/image-patch/backups/<app>/<date-time>/`.
-   - *SQLite:* move the live file and its `-wal` and `-shm` files aside, then `sudo cp -p` the backup into its place. A leftover `-wal` would corrupt it.
+   - *SQLite:* move the live file and its `-wal` and `-shm` files aside, then `sudo cp -p` the backup into its place. A leftover `-wal` would corrupt it. The backup carries the owner and permissions the live file had; check with `ls -l` that they match the file you moved aside.
    - *Postgres:* `sudo cat <folder>/<db>.dump | docker exec -i <container> pg_restore -U <user> -d postgres --create --clean --if-exists --exit-on-error`. The `-d postgres` is right: it drops the app's database and makes it again. Restoring into the changed database would leave the new release's tables behind.
-   - *MongoDB:* `mongorestore --drop --archive --gzip` with `mongo.archive.gz` as its input.
+   - *MongoDB:* the backup holds every database on that server, so stop everything else that uses it too. Drop the app's database first, because `mongorestore --drop` alone leaves behind any collection the new release added. Then restore just that one (`<db>` is its name):
+
+     ```bash
+     docker exec -it <container> sh -c 'mongosh -u "$MONGO_INITDB_ROOT_USERNAME" --authenticationDatabase admin <db> --eval "db.dropDatabase()"'
+     docker cp <folder>/mongo.archive.gz <container>:/tmp/restore.gz
+     docker exec -it <container> sh -c 'mongorestore -u "$MONGO_INITDB_ROOT_USERNAME" --authenticationDatabase admin --archive=/tmp/restore.gz --gzip --nsInclude="<db>.*"; rm /tmp/restore.gz'
+     ```
+
+     Both ask for the password. Leave out `-u` and `--authenticationDatabase` if yours has no login.
 4. **Put the old image back:** `sudo docker tag patched/<image>-previous patched/<image>` (`patched/x/y:latest-previous`, for example). If you had changed the tag by hand, put the old tag back in the compose file and the list instead.
 5. **Start it** with `docker compose up -d <service>`, and look with `sudo image-patch --check`.
 
