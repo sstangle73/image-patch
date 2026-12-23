@@ -2,7 +2,11 @@
 
 ## Reporting a vulnerability
 
-Please report a security problem privately, not in a public issue: open a [GitLab issue](https://gitlab.com/sstangle73/image-patch/-/issues/new) marked **confidential**. Only you and the project's members can see it, and today that's the maintainer alone. Say what you can of:
+Please report a security problem privately, not in a public issue. This project lives on [GitLab](https://gitlab.com/sstangle73/image-patch) and is mirrored to GitHub, and either route works:
+- **[Report a vulnerability](https://github.com/sstangle73/image-patch/security/advisories/new)** on the GitHub mirror's *Security* tab, or
+- a [GitLab issue](https://gitlab.com/sstangle73/image-patch/-/issues/new) marked **confidential**. Only you and the project's members can see it, and today that's the maintainer alone.
+
+Say what you can of:
 - the version or commit, and your Docker version;
 - how to reproduce it, or a proof of concept;
 - what someone could do with it.
