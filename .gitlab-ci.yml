@@ -19,7 +19,7 @@ stages: [test]
 lint:
   stage: test
   script:
-    - pip install -q ruff==0.14.0
+    - pip install -q ruff==0.17.7
     - ruff check .
 
 test:
