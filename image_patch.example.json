@@ -1,0 +1,51 @@
+{
+ "settings": {
+  "timer": "05:30",
+  "timezone": "",
+  "keep_free_gb": 20,
+  "keep_backups": 3,
+  "prune": false
+ },
+ "hosts": {
+  "myhost": {
+   "nginx:alpine": ["website", "wiki-proxy"],
+
+   "ghcr.io/kiwix/kiwix-serve:latest": {
+    "containers": ["kiwix"],
+    "layer": false,
+    "probes": {"kiwix": [{"url": "http://127.0.0.1:8084/"}]}
+   },
+
+   "ghcr.io/mealie-recipes/mealie:latest": {
+    "containers": ["mealie"],
+    "layer": false,
+    "database": {"sqlite": ["/srv/mealie/data/mealie.db"]},
+    "probes": {"mealie": [{"url": "http://127.0.0.1:9925/api/app/about", "expect": "version"}]}
+   },
+
+   "ghcr.io/immich-app/immich-server:v3": {
+    "containers": ["immich_server"],
+    "layer": false,
+    "group": "immich",
+    "database": {"postgres": {"container": "immich_postgres", "db": "immich"}},
+    "probes": {"immich_server": [{"url": "http://127.0.0.1:2283/api/server/ping", "expect": "pong"}]}
+   },
+   "ghcr.io/immich-app/immich-machine-learning:v3": {
+    "containers": ["immich_machine_learning"],
+    "layer": false,
+    "group": "immich",
+    "keep_previous": false
+   }
+  }
+ },
+ "coverage": {
+  "myhost": {
+   "mode": "report",
+   "others": {
+    "immich_postgres": "pinned by digest; moves with Immich's own compose file",
+    "immich_redis": "pinned by digest; moves with Immich's own compose file",
+    "my-own-app": "built here from its own source"
+   }
+  }
+ }
+}

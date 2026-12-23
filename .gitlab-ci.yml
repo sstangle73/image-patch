@@ -1,0 +1,32 @@
+# Lint and test on every push and merge request, with the shared secret scan (sstangle73/ci-templates).
+include:
+  - project: sstangle73/ci-templates
+    ref: main
+    file: gitleaks.yml
+
+image: public.ecr.aws/docker/library/python:3.13-slim
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages: [test]
+
+lint:
+  stage: test
+  script:
+    - pip install -q ruff==0.14.0
+    - ruff check .
+
+test:
+  stage: test
+  parallel:
+    matrix:
+      - PYTHON: ["3.9", "3.13"]
+  image: public.ecr.aws/docker/library/python:$PYTHON-slim
+  script:
+    - python -W ignore -m unittest discover tests
