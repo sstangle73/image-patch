@@ -200,4 +200,6 @@ MIT, see [LICENSE](LICENSE).
 
 This is free and staying that way. If it's useful to you, you can [buy me a coffee](https://buymeacoffee.com/stevenstorie).
 
+Questions, bugs and merge requests go to [GitLab](https://gitlab.com/sstangle73/image-patch/-/issues); the GitHub copy is a mirror.
+
 Built by [Steven Storie](https://gitlab.com/sstangle73), with Claude.
