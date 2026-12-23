@@ -212,6 +212,13 @@ def night(job):
     return code
 
 
+def replaced(name):
+    """Whether the container has another image than now. One quick question: on a busy host, asking the image for its
+    version took so long that the run had finished before it could be cut off."""
+    was = ip.inspect(name)["Image"]
+    return lambda: (ip.inspect(name) or {}).get("Image", was) != was
+
+
 def kill_once(d, when):
     """Start a night and kill it outright, as a power cut would, as soon as when() is true."""
     p = d.start()
@@ -230,7 +237,7 @@ def kill_once(d, when):
 def drill_cut(d):
     d.publish(1).deploy({"app": ["cut"]})
     d.publish(2)
-    kill_once(d, lambda: d.version_or_none("ip-drill-cut") == 2)
+    kill_once(d, replaced("ip-drill-cut"))
     expect("the state on disk says a change was going on", "pending" in d.state(), True)
     good = d.state()["good"]["digest"] if "good" in d.state() else d.state()["current"]["digest"]
     expect("the next night", d.run(), 0)
@@ -242,7 +249,7 @@ def drill_cut(d):
               ip.tagged(ip.patched_ref(d.up()), "previous")), good)
     # the same with a release that is no good: the half-done one must not become the one to go back to
     d.publish(3, sick=True)
-    kill_once(d, lambda: d.version_or_none("ip-drill-cut") == 3)
+    kill_once(d, replaced("ip-drill-cut"))
     expect("the night after a cut-off bad release", d.run(), 1)
     expect("back on", d.version("ip-drill-cut"), 2)
     expect("the bad release is blocked", len(d.state()["failed_releases"]), 1)
@@ -315,7 +322,7 @@ def drill_cutdb(d):
     data = os.path.join(d.dir, "data-cutdb", "app.db")
     d.publish(1).deploy({"app": ["cutdb"]}, database={"sqlite": [data]}, wait=20)
     d.publish(2, slow=5)
-    kill_once(d, lambda: d.version_or_none("ip-drill-cutdb") == 2)
+    kill_once(d, replaced("ip-drill-cutdb"))
     expect("the next night goes on", d.run(), 0)
     expect("on the new release", (d.version("ip-drill-cutdb"), d.note("cutdb")), (2, (2, "made by a person")))
     expect("nothing left open", "pending" in d.state(), False)
@@ -393,14 +400,6 @@ def drill_game(d):
     expect("the played image is still the one kept", ip.image_id(played), first)
 
 
-def version_or_none(self, n):
-    try:
-        return self.version(n)
-    except Failed:
-        return None
-
-
-Drill.version_or_none = version_or_none
 DRILLS = {k[6:]: v for k, v in list(globals().items()) if k.startswith("drill_")}
 
 

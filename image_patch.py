@@ -1852,14 +1852,18 @@ def install(host, config=None):
         return 3
     os.umask(0o022)
     os.makedirs(os.path.dirname(CONF), exist_ok=True)
-    if os.path.abspath(__file__) != PROGRAM:
-        shutil.copy(os.path.abspath(__file__), PROGRAM)
-    os.chmod(PROGRAM, 0o755)
     if os.path.abspath(source) != CONF:
         with open(source, "rb") as a, open(CONF + ".new", "wb", opener=lambda p, f: os.open(p, f, 0o600)) as b:
             b.write(a.read())
         os.replace(CONF + ".new", CONF)
     os.chmod(CONF, 0o600)                           # root's alone: a probe can hold a login
+    # The program after its list, and in one step: cut off in between, the old one still runs, never a new one on an old
+    # list (another label, and it wouldn't know its own images) or half a file.
+    if os.path.abspath(__file__) != PROGRAM:
+        shutil.copy(os.path.abspath(__file__), PROGRAM + ".new")
+        os.chmod(PROGRAM + ".new", 0o755)
+        os.replace(PROGRAM + ".new", PROGRAM)
+    os.chmod(PROGRAM, 0o755)
     print(f"list: {CONF}" + ("" if os.path.abspath(source) == CONF else f", from {source}"))
     with open(os.path.join(UNITS, "image-patch.service"), "w") as f:
         f.write("""[Unit]

@@ -2295,6 +2295,13 @@ class Install(KeepSettings):
         self.assertEqual(self.install()[0], 3)
         self.assertEqual([p.name for p in self.tmp.iterdir()], ["image_patch.json"])
 
+    def test_the_list_is_in_place_before_the_program(self):
+        """Cut off in between, the new program would run on the old list, and with the default label."""
+        real, order = os.replace, []
+        with mock.patch.object(ip.os, "replace", lambda a, b: (order.append(b), real(a, b))):
+            self.assertEqual(self.install()[0], 0)
+        self.assertEqual(order, [ip.CONF, ip.PROGRAM])
+
     def test_systemd_saying_no_is_a_failure(self):
         for word in ("daemon-reload", "enable", "restart"):
             self.fails = (word,)
