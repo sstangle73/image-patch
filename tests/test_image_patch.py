@@ -519,6 +519,15 @@ class Nights(Case):
         with mock.patch.object(ip, "inspect", lambda name: c), mock.patch.object(ip, "run", side_effect=AssertionError):
             self.assertEqual(ip.compose_up("web1"), (False, "not a compose container"))
 
+    def test_an_image_whose_user_is_a_line_of_dockerfile_isnt_built(self):
+        self.d.images[self.d.registry[UP][1]]["user"] = "101\nRUN x \\"
+        with self.assertRaisesRegex(ip.Stop, "isn't a user"):
+            self.d(["docker", "pull", "-q", UP])
+            ip.config_user(UP)
+        for user in ("", "101", "1000:1000", "node", "www-data:www-data"):
+            self.d.images[self.d.registry[UP][1]]["user"] = user
+            self.assertEqual(ip.config_user(UP), user)
+
     def test_broken_image_goes_back_and_isnt_tried_again(self):
         old = self.first()
         self.d.repo_pkgs += "busybox-1.38-r0\n"
@@ -1104,10 +1113,15 @@ class Modes(Entries):
         self.assertEqual(ip.seed({UP: e}), 3)
         self.assertNotIn(REF, self.d.tags)
 
+    def test_seed_says_when_an_image_cant_be_made(self):
+        self.d.build_fails = True
+        self.assertEqual(ip.seed({UP: self.entry(layer=False)}), 3)
+        self.assertNotIn(REF, self.d.tags)
+
     def test_seed_gives_a_new_host_its_images_and_the_first_night_makes_them_ours(self):
         e = self.entry(layer=False)
         self.assertEqual(ip.seed({UP: e}), 0)
-        self.assertEqual(self.d.tags[REF], self.d.tags[UP])
+        self.assertEqual(self.d.last_dockerfile, f"FROM {UP}\nLABEL{ip.NO_PATHS}\n")
         n = len(self.d.calls)
         self.assertEqual(ip.seed({UP: e}), 0)                  # there already: nothing pulled again
         self.assertFalse([c for c in self.d.calls[n:] if "pull" in c])
@@ -1242,6 +1256,14 @@ class DbCase(Entries):
                 with self.assertRaisesRegex(ip.NoBackup, "is a link"):
                     ip.copy_sqlite(str(self.file), str(out))
             self.assertEqual(list(out.iterdir()), [])
+        real, looks = os.path.islink, []
+
+        def later(p):                                   # swapped once the copy has begun
+            looks.append(p)
+            return str(p) == str(self.file) and looks.count(p) > 1 or real(p)
+        with mock.patch.object(ip.os.path, "islink", later), self.assertRaisesRegex(ip.NoBackup, "is a link"):
+            ip.copy_sqlite(str(self.file), str(out))
+        (out / "app.db").unlink()
         ip.copy_sqlite(str(self.file), str(out))
         self.assertEqual(self.value(out / "app.db"), "from version 1")
 

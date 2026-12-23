@@ -493,7 +493,10 @@ def config_user(ref):
     out = ask(["docker", "image", "inspect", "-f", "user={{.Config.User}}", ref])
     if out is None:
         raise Stop(f"{ref} is gone")                # never "no user": the build would leave it running as root
-    return out.removeprefix("user=")
+    user = out.removeprefix("user=").strip()
+    if user and not re.fullmatch(r"[\w.-]+(:[\w.-]+)?", user):      # it goes into a Dockerfile: no lines of its own there
+        raise Stop(f"{ref}: its user isn't a user: {user[:80]!r}")
+    return user
 
 
 def dockerfile(upstream, base, pm, user, digest):
@@ -1492,11 +1495,16 @@ def read_from_file(cmd, path, timeout=3600):
 def copy_sqlite(src, folder):
     """A consistent copy of a live SQLite file through its own backup API, read back whole. Never through a link: the
     app can write in that folder, and root would follow it to any file of the host's."""
-    links = [p for p in (src, src + "-wal", src + "-journal", *map(str, pathlib.PurePath(src).parents)) if os.path.islink(p)]
-    if links:
-        raise NoBackup(f"{links[0]} is a link: name the real file in the list")
+    paths = (src, src + "-wal", src + "-journal", *map(str, pathlib.PurePath(src).parents))
+
+    def no_links():
+        for p in paths:
+            if os.path.islink(p):
+                raise NoBackup(f"{p} is a link: name the real file in the list")
+    no_links()
     if not os.path.isfile(src):
         raise NoBackup(f"{src}: no such file")
+    was = os.lstat(src)
     dst = os.path.join(folder, os.path.basename(src))
     if os.path.exists(dst):
         raise NoBackup(f"{dst}: two files of one name")
@@ -1516,7 +1524,10 @@ def copy_sqlite(src, folder):
         b.close()
     if found != "ok" or not tables:
         raise NoBackup(f"{src}: the copy has {tables} tables and quick_check says {found}")
-    st = os.stat(src)
+    no_links()                                      # nor swapped for one meanwhile
+    st = os.lstat(src)
+    if (st.st_dev, st.st_ino) != (was.st_dev, was.st_ino):
+        raise NoBackup(f"{src}: another file took its place during the copy")
     if hasattr(os, "chown"):
         os.chown(dst, st.st_uid, st.st_gid)         # so a copy put back belongs to the app
     os.chmod(dst, st.st_mode & 0o777)
@@ -1989,7 +2000,17 @@ def seed(images):
             log(f"{ref}: not pulled: {err.strip()[-200:]}")
             code = 6
             continue
-        tag(up, ref)
+        tmp = tempfile.mkdtemp(prefix="image-patch.")           # not a bare tag, for NO_PATHS' sake
+        try:
+            with open(os.path.join(tmp, "Dockerfile"), "w", encoding="utf-8") as f:
+                f.write(f"FROM {up}\nLABEL{NO_PATHS}\n")
+            rc, out, err = run(["docker", "build", "-q", "-t", ref, tmp], 300)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if rc:
+            log(f"{ref}: not made: {why_failed(err or out)}")
+            code = 3
+            continue
         log(f"{ref}: {up} as it is, for its first start here"
             + (": its newest release, which changes a database put back from a backup as it starts, so keep that backup"
                if job.db else ""))
