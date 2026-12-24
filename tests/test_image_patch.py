@@ -9,6 +9,7 @@ proves the checks. Made-up values only.
 """
 import contextlib
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -141,7 +142,7 @@ class FakeDocker:
                 return 0, {"apk": "/sbin/apk\n", "apt": "/usr/bin/apt-get\n"}.get(img["pm"], ""), ""
             if prog == "sh":                              # the package list, as the image has it
                 assert a[-1].startswith(ip.PKG_LIST[img["pm"]]) and a[a.index("--user") + 1] == "0", a
-                py = "pip" in a[-1] and img.get("py")
+                py = "/venv/bin/python" in a[-1] and img.get("py")
                 return 0, (img.get("own") or img["pkgs"]) + (f"brotli=={py}\n" if py else ""), ""
             if prog == "cat":
                 return (0, img["pkgs"], "") if img["pkgs"] else (1, "", "No such file")
@@ -218,7 +219,7 @@ class FakeDocker:
             self.images.setdefault(iid, dict(parent, repodigests=[], plain=True))
         else:
             pkgs = self.repo_pkgs if parent["pm"] == "apk" else "libc6=2.41\n"
-            want = re.search(r"'brotli==([\d.]+)'", text)
+            want = re.search(r" raise brotli==([\d.]+)", text)
             if want and parent.get("py"):             # raised if older; listed either way
                 pkgs += f"brotli=={max(want.group(1), parent['py'])}\n"
             iid = h("patched", base, pkgs)
@@ -362,7 +363,7 @@ class PythonPackages(Case):
     """An app's own Python packages, which the distribution's upgrade can't reach: raised when older, else untouched."""
 
     CURRENT = "musl-1.2.5-r1\nbrotli-libs-1.2.1-r0\n"     # FakeDocker's distribution tonight
-    ENTRY = {"containers": ["web1"], "python": {"pip": "/venv/bin/pip", "packages": {"brotli": "1.2.1"}}}
+    ENTRY = {"containers": ["web1"], "python": {"interpreter": "/venv/bin/python", "packages": {"brotli": "1.2.1"}}}
 
     def app(self, version, py):
         self.d.images[self.d.upstream(version=version, own=self.CURRENT)]["py"] = py
@@ -398,17 +399,70 @@ class PythonPackages(Case):
         self.assertEqual(self.d.last_dockerfile.count("RUN "), 1)
         self.assertNotIn("pip", self.d.last_dockerfile)
 
-    def test_it_only_installs_what_is_older_and_only_a_wheel(self):
-        run = ip.python_run(self.ENTRY["python"])
-        self.assertLess(run.index("--no-index --no-deps 'brotli>=1.2.1'"), run.index("--only-binary :all: 'brotli==1.2.1'"))
-        self.assertEqual(run.count("--isolated"), 4)
-        self.assertEqual(run.count("\n"), 1)
+    def test_the_dockerfile_step_is_one_line_and_keeps_the_images_user(self):
+        self.app("0", "1.2.0")
+        self.first()
+        self.go()
+        runs = [ln for ln in self.d.last_dockerfile.splitlines() if ln.startswith("RUN ")]
+        self.assertEqual(len(runs), 2)
+        shell, c, command = json.loads(runs[1][4:])
+        self.assertEqual((shell, c), ("/bin/sh", "-c"))
+        self.assertTrue(command.endswith(f") >> {ip.PKGS}"), command)
+        self.assertLess(self.d.last_dockerfile.index(runs[1]), self.d.last_dockerfile.index("USER 101"))
+
+    def test_a_look_that_fails_isnt_taken_for_nothing_to_do(self):
+        self.app("0", "1.2.0")
+        self.first()
+        self.d.broken = [(("--user", " list brotli=="), (1, "musl-1.2.5-r1\n", "brotli: its version can't be read"))]
+        self.assertEqual(self.go(), 3)
+        self.assertEqual(self.ups(), [])
+
+    def code(self, installed, what="raise", after="1.2.1"):
+        """PYTHON_CODE itself, with a made-up package and pip: (its exit, what it printed, pip's command or None)"""
+        now, ran, out = [installed], [], io.StringIO()
+
+        def version(name):
+            if now[0] == "absent":
+                raise importlib.metadata.PackageNotFoundError(name)
+            return now[0]
+
+        def pip(cmd, **kw):
+            ran.append((cmd, kw))
+            now[0] = after
+
+        with mock.patch("importlib.metadata.version", version), mock.patch("subprocess.run", pip), \
+                mock.patch.object(sys, "argv", ["-c", what, "brotli==1.2.1"]), contextlib.redirect_stdout(out):
+            try:
+                exec(compile(ip.PYTHON_CODE, "code", "exec"), {})
+                rc = 0
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue(), ran[0] if ran else None
+
+    def test_only_an_older_one_is_raised(self):
+        for old in ("1.2.0", "1.1", "1.2.1rc1", "1.2.1.dev3", "0.9.9"):
+            with self.subTest(old):
+                rc, out, ran = self.code(old)
+                self.assertEqual((rc, out), (0, "brotli==1.2.1\n"))
+                self.assertEqual(ran[0][-1], "brotli==1.2.1")
+                self.assertLessEqual({"--isolated", "--no-deps", "--only-binary", "https://pypi.org/simple"}, set(ran[0]))
+                self.assertEqual((ran[1]["env"]["PIP_CONFIG_FILE"], ran[1]["check"]), (os.devnull, True))
+        for new in ("1.2.1", "1.2.1.0", "1.2.1.post1", "1.2.1+local", "1.2.10", "1.10", "2"):
+            with self.subTest(new):
+                self.assertEqual(self.code(new), (0, f"brotli=={new}\n", None))
+        self.assertEqual(self.code("absent"), (0, "brotli absent\n", None))
+        self.assertEqual(self.code("1.2.0", "list"), (0, "brotli==1.2.0\n", None))
+
+    def test_what_it_cant_read_or_raise_stops_it(self):
+        self.assertIn("can't be read", self.code(None)[0])
+        self.assertIn("not a version", self.code("1!1.0")[0])
+        self.assertIn("after raising it", self.code("1.2.0", after="1.2.0")[0])      # pip said fine, and did nothing
 
     def test_a_bad_entry_is_refused(self):
-        good = {"pip": "/venv/bin/pip", "packages": {"brotli": "1.2.1"}}
-        for bad in ({}, {"pip": "/venv/bin/pip"}, dict(good, packages={}), dict(good, pip="pip"), dict(good, pip="/a b/pip"),
-                    dict(good, pip="/pip; id"), dict(good, packages={"brotli": "1.2.1'; id"}), dict(good, extra=1),
-                    dict(good, packages={"brotli\nRUN id": "1"}), dict(good, packages={"brotli": ">=1"}),
+        good = {"interpreter": "/venv/bin/python", "packages": {"brotli": "1.2.1"}}
+        for bad in ({}, {"interpreter": "/venv/bin/python"}, dict(good, packages={}), dict(good, interpreter="python"), dict(good, interpreter="/a b/python"),
+                    dict(good, interpreter="/python; id"), dict(good, packages={"brotli": "1.2.1'; id"}), dict(good, extra=1),
+                    dict(good, packages={"brotli\nRUN id": "1"}), dict(good, packages={"brotli": ">=1"}), dict(good, packages={"brotli": "1.2.1rc1"}),
                     dict(good, packages=["brotli"]), dict(good, packages={"brotli": "1.2.1\n"})):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 ip.Job(UP, dict(self.ENTRY, python=bad), {})

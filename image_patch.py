@@ -75,6 +75,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -123,15 +124,42 @@ UPGRADE = {
             f"apt-get -y -qq {APT_NET} -o Dpkg::Options::=--force-confold upgrade && rm -rf /var/lib/apt/lists/* && "
             "mkdir -p {d} && " + PKG_LIST["apt"].replace("{", "{{").replace("}", "}}") + " > {f}"),
 }
-# The app's own Python packages (2a), after the upgrade. --no-index finds nothing to install, so it succeeds only when the
-# version in the image is new enough; then nothing is touched. --isolated: the image's own pip settings (another index,
-# say) don't count. Wheels only: no package's build script runs as root here. A pip or package that a later release no
-# longer has is passed over: the fix must never keep that release out.
-PIP = "{pip} --isolated --disable-pip-version-check"
-PIP_LIST = "if [ -x {pip} ]; then " + PIP + " list --format=freeze 2>/dev/null | grep -iE '^({names})==' | sort; fi; true"
-PIP_RAISE = ("if " + PIP + " show {name} >/dev/null 2>&1; then "
-             + PIP + " install --no-index --no-deps '{name}>={version}' >/dev/null 2>&1 || "
-             + PIP + " install --no-cache-dir --no-deps --only-binary :all: '{name}=={version}' || exit 1; fi; ")
+# The app's own Python packages (2a), after the upgrade: run by the app's own interpreter, "raise" in the build and "list"
+# on the upstream image, and both print the same list, for the package list. A package that isn't there is passed over;
+# anything it can't read stops the build or the look, never passes for "nothing to do". pip reads none of the image's
+# settings (another index, say), and takes wheels only: no package's build script runs as root here.
+PYTHON_CODE = """
+import importlib, os, re, subprocess, sys
+from importlib import metadata
+
+def have(name):
+    importlib.invalidate_caches()
+    try:
+        return metadata.version(name) or sys.exit(name + ": its version can't be read")
+    except metadata.PackageNotFoundError:
+        return ""
+
+def order(version):
+    m = re.match("([0-9]+(?:[.][0-9]+)*)(.*)", version)
+    if not m or "!" in version:
+        sys.exit(version + ": not a version this can compare")
+    numbers = [int(n) for n in m.group(1).split(".")]
+    while numbers and not numbers[-1]:
+        numbers.pop()
+    return numbers, not re.match("[-_.]?(a|b|c|rc|pre|dev)", m.group(2), re.I)
+
+for want in sys.argv[2:]:
+    name, fixed = want.split("==")
+    version = have(name)
+    if sys.argv[1] == "raise" and version and order(version) < order(fixed):
+        subprocess.run([sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
+                        "--no-cache-dir", "--no-deps", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple",
+                        want], check=True, stdout=2, env=dict(os.environ, PIP_CONFIG_FILE=os.devnull))
+        version = have(name)
+        if order(version) != order(fixed):
+            sys.exit(name + " is " + version + " after raising it to " + fixed)
+    print(name + "==" + version if version else name + " absent")
+"""
 # Where a container's compose project is, compose_of() reads from its labels, and a container has its image's labels too
 # where compose sets none. An image could so name a file its own container wrote, for root to run. Blank here, they are
 # compose's or nothing.
@@ -512,29 +540,27 @@ def config_user(ref):
 
 
 def python_entry(upstream, e):
-    """An entry's "python": {"pip": its path in the image, "packages": {name: version}}, or None. Each goes into a
-    Dockerfile's RUN, so only what a path, a name and a version are made of."""
+    """An entry's "python": {"interpreter": its path in the image, "packages": {name: version}}, or None. Each goes into
+    a command that root runs, so only what a path, a name and a plain version are made of."""
     if e is None:
         return None
-    if not (isinstance(e, dict) and set(e) == {"pip", "packages"} and isinstance(e["packages"], dict) and e["packages"]
-            and re.fullmatch(r"(/[\w.-]+)+", str(e["pip"]))
-            and all(re.fullmatch(r"[A-Za-z0-9]([\w.-]*[A-Za-z0-9])?", str(n)) and re.fullmatch(r"[0-9][0-9A-Za-z.]*", str(v))
+    if not (isinstance(e, dict) and set(e) == {"interpreter", "packages"} and isinstance(e["packages"], dict) and e["packages"]
+            and re.fullmatch(r"(/[\w.-]+)+", str(e["interpreter"]))
+            and all(re.fullmatch(r"[A-Za-z0-9]([\w.-]*[A-Za-z0-9])?", str(n)) and re.fullmatch(r"[0-9]+(\.[0-9]+)*", str(v))
                     for n, v in e["packages"].items())):
-        raise ValueError(f'{upstream}: "python" is {{"pip": "/path/to/pip", "packages": {{"name": "1.2.3"}}}}')
+        raise ValueError(f'{upstream}: "python" is {{"interpreter": "/path/to/python", "packages": {{"name": "1.2.3"}}}}')
     return e
 
 
-def python_list(python):
-    """The command that lists those packages as the image has them, for the package list."""
-    names = "|".join(re.sub(r"[-_.]+", "[-_.]+", n) for n in sorted(python["packages"]))
-    return PIP_LIST.format(pip=python["pip"], names=names)
+def python_command(python, what):
+    """"raise" or "list", for sh. An image without that interpreter any more says so, alike in both lists."""
+    path, wants = python["interpreter"], " ".join(f"{n}=={v}" for n, v in sorted(python["packages"].items()))
+    return f"if [ -x {path} ]; then {path} -I -c {shlex.quote(PYTHON_CODE)} {what} {wants}; else echo {path} absent; fi"
 
 
 def python_run(python):
-    if not python:
-        return ""
-    raises = "".join(PIP_RAISE.format(pip=python["pip"], name=n, version=v) for n, v in sorted(python["packages"].items()))
-    return f"RUN if [ -x {python['pip']} ]; then {raises}fi; {{ {python_list(python)}; }} >> {PKGS}\n"
+    """Its RUN, in the JSON form, which holds a command of several lines."""
+    return "RUN " + json.dumps(["/bin/sh", "-c", f"({python_command(python, 'raise')}) >> {PKGS}"]) + "\n" if python else ""
 
 
 def dockerfile(upstream, base, pm, user, digest, python=None):
@@ -570,7 +596,7 @@ def fingerprint(ref):
 def upstream_fingerprint(ref, pm, python=None):
     """The same fingerprint, of the upstream image's own packages: listed by the commands a build writes them with."""
     rc, out, _ = run(["docker", "run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "sh", ref, "-c",
-                      PKG_LIST[pm] + ("; " + python_list(python) if python else "")], 120)
+                      PKG_LIST[pm] + (" && " + python_command(python, "list") if python else "")], 120)
     return hashlib.sha256(out.encode()).hexdigest()[:16] if rc == 0 and out.strip() else None
 
 
