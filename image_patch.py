@@ -11,6 +11,9 @@ Each night, for every upstream image listed for this host in image_patch.json:
   2. build patched/<upstream>: FROM the upstream digest, USER root, `apk upgrade` or `apt-get upgrade` (cache-busted by
      the day, so new distribution fixes come in without a new upstream build), the image's own USER put back, and the
      package list written to /usr/local/share/image-patch/packages;
+  2a. an app's own Python packages aren't the distribution's, so the upgrade can't reach them. The list can name some
+     ("python"), each with the version that has the fix: one that is older in the image is raised to exactly that
+     version, from PyPI; one as new or newer, or that the image no longer has, is left alone;
   2b. if the upgrade changed nothing (the upstream image's own package list is the same), use the upstream image as it
      is instead: patched/<upstream> is then the publisher's own layers with this job's labels and nothing added, so the
      container runs their image, and the apt or apk layer comes back only on a night the distribution has a fix their
@@ -29,9 +32,9 @@ Each night, for every upstream image listed for this host in image_patch.json:
   4c. the state is saved after each image, and before a tag moves it says so ("pending"): a run cut off halfway is put
      right by the next one, which goes back to the image before it and starts over.
 Per image, the list can say more (image_patch.json, _entries): the publisher's image only, with no layer; images that
-change together; a database to back up before a new release, which then is never put back by itself; a game, left stopped
-or left running; probes from outside the container; no spare copy of the biggest images. An update that wouldn't leave
-20 GB free isn't started.
+change together; Python packages of the app's own to raise; a database to back up before a new release, which then is
+never put back by itself; a game, left stopped or left running; probes from outside the container; no spare copy of the
+biggest images. An update that wouldn't leave 20 GB free isn't started.
 A container still on the upstream image (compose not switched to patched/ yet) is left alone; its image is still built.
   5. with the setting "prune", tidy up (tidy()): images no tag names any more, and build cache over a week old or past
      10 GB, whoever made them.
@@ -120,6 +123,15 @@ UPGRADE = {
             f"apt-get -y -qq {APT_NET} -o Dpkg::Options::=--force-confold upgrade && rm -rf /var/lib/apt/lists/* && "
             "mkdir -p {d} && " + PKG_LIST["apt"].replace("{", "{{").replace("}", "}}") + " > {f}"),
 }
+# The app's own Python packages (2a), after the upgrade. --no-index finds nothing to install, so it succeeds only when the
+# version in the image is new enough; then nothing is touched. --isolated: the image's own pip settings (another index,
+# say) don't count. Wheels only: no package's build script runs as root here. A pip or package that a later release no
+# longer has is passed over: the fix must never keep that release out.
+PIP = "{pip} --isolated --disable-pip-version-check"
+PIP_LIST = "if [ -x {pip} ]; then " + PIP + " list --format=freeze 2>/dev/null | grep -iE '^({names})==' | sort; fi; true"
+PIP_RAISE = ("if " + PIP + " show {name} >/dev/null 2>&1; then "
+             + PIP + " install --no-index --no-deps '{name}>={version}' >/dev/null 2>&1 || "
+             + PIP + " install --no-cache-dir --no-deps --only-binary :all: '{name}=={version}' || exit 1; fi; ")
 # Where a container's compose project is, compose_of() reads from its labels, and a container has its image's labels too
 # where compose sets none. An image could so name a file its own container wrote, for root to run. Blank here, they are
 # compose's or nothing.
@@ -128,7 +140,7 @@ DOCKERFILE = """FROM {base}
 USER root
 ARG PATCH_DAY
 RUN {upgrade}
-{user}LABEL {label}="1" {label}.upstream="{upstream}" {label}.digest="{digest}"{no_paths}
+{python}{user}LABEL {label}="1" {label}.upstream="{upstream}" {label}.digest="{digest}"{no_paths}
 """
 # The upstream image as it is, when its own packages are already the newest (2b): no RUN, so no layer and the same
 # filesystem as the publisher's; only the labels, which tell a scanner what it really is, and .plain.
@@ -499,17 +511,43 @@ def config_user(ref):
     return user
 
 
-def dockerfile(upstream, base, pm, user, digest):
+def python_entry(upstream, e):
+    """An entry's "python": {"pip": its path in the image, "packages": {name: version}}, or None. Each goes into a
+    Dockerfile's RUN, so only what a path, a name and a version are made of."""
+    if e is None:
+        return None
+    if not (isinstance(e, dict) and set(e) == {"pip", "packages"} and isinstance(e["packages"], dict) and e["packages"]
+            and re.fullmatch(r"(/[\w.-]+)+", str(e["pip"]))
+            and all(re.fullmatch(r"[A-Za-z0-9]([\w.-]*[A-Za-z0-9])?", str(n)) and re.fullmatch(r"[0-9][0-9A-Za-z.]*", str(v))
+                    for n, v in e["packages"].items())):
+        raise ValueError(f'{upstream}: "python" is {{"pip": "/path/to/pip", "packages": {{"name": "1.2.3"}}}}')
+    return e
+
+
+def python_list(python):
+    """The command that lists those packages as the image has them, for the package list."""
+    names = "|".join(re.sub(r"[-_.]+", "[-_.]+", n) for n in sorted(python["packages"]))
+    return PIP_LIST.format(pip=python["pip"], names=names)
+
+
+def python_run(python):
+    if not python:
+        return ""
+    raises = "".join(PIP_RAISE.format(pip=python["pip"], name=n, version=v) for n, v in sorted(python["packages"].items()))
+    return f"RUN if [ -x {python['pip']} ]; then {raises}fi; {{ {python_list(python)}; }} >> {PKGS}\n"
+
+
+def dockerfile(upstream, base, pm, user, digest, python=None):
     d, f = os.path.dirname(PKGS), PKGS
-    return DOCKERFILE.format(base=base, upgrade=UPGRADE[pm].format(d=d, f=f),
+    return DOCKERFILE.format(base=base, upgrade=UPGRADE[pm].format(d=d, f=f), python=python_run(python),
                              user=f"USER {user}\n" if user else "", label=LABEL, upstream=upstream, digest=digest, no_paths=NO_PATHS)
 
 
-def build(upstream, base, pm, user, digest, tag, day):
+def build(upstream, base, pm, user, digest, tag, day, python=None):
     tmp = tempfile.mkdtemp(prefix="image-patch.")
     try:
         with open(os.path.join(tmp, "Dockerfile"), "w", encoding="utf-8") as f:
-            f.write(dockerfile(upstream, base, pm, user, digest))
+            f.write(dockerfile(upstream, base, pm, user, digest, python))
         rc, out, err = run(["docker", "build", "-q", "--build-arg", f"PATCH_DAY={day}", "-t", tag, tmp], BUILD_TIMEOUT)
         return rc == 0, why_failed(err or out)
     finally:
@@ -529,10 +567,10 @@ def fingerprint(ref):
     return hashlib.sha256(out.encode()).hexdigest()[:16] if rc == 0 and out.strip() else None
 
 
-def upstream_fingerprint(ref, pm):
-    """The same fingerprint, of the upstream image's own packages: listed by the command a build writes them with."""
+def upstream_fingerprint(ref, pm, python=None):
+    """The same fingerprint, of the upstream image's own packages: listed by the commands a build writes them with."""
     rc, out, _ = run(["docker", "run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "sh", ref, "-c",
-                      PKG_LIST[pm]], 120)
+                      PKG_LIST[pm] + ("; " + python_list(python) if python else "")], 120)
     return hashlib.sha256(out.encode()).hexdigest()[:16] if rc == 0 and out.strip() else None
 
 
@@ -553,7 +591,7 @@ class Job:
     """One upstream image of the list, the containers that run it, and its part of the state. Its entry is the
     containers' names, or an object (image_patch.json's _entries says what each key means)."""
 
-    KEYS = {"containers", "layer", "group", "database", "wait", "probes", "game", "keep_previous"}
+    KEYS = {"containers", "layer", "group", "database", "wait", "probes", "game", "keep_previous", "python"}
 
     def __init__(self, upstream, entry, state):
         e = entry if isinstance(entry, dict) else {"containers": entry}
@@ -562,6 +600,9 @@ class Job:
             raise ValueError(f"{upstream}: unknown keys in its entry: {', '.join(sorted(unknown))}")
         self.upstream, self.ref, self.names = upstream, patched_ref(upstream), list(e["containers"])
         self.layer, self.group = e.get("layer", True), e.get("group")
+        self.python = python_entry(upstream, e.get("python"))
+        if self.python and not self.layer:
+            raise ValueError(f'{upstream}: "python" needs our layer, and "layer" is false')
         self.db, self.game = e.get("database"), e.get("game", False)
         self.wait, self.keep_previous = e.get("wait", DB_WAIT), e.get("keep_previous", True)
         self.backup = None                          # where tonight's database backup is
@@ -1146,15 +1187,15 @@ def prepare(job, mode, day, sleep, pull_retries):
     st["pm"] = pm
     cand = tagged(ref, "candidate")
     user = config_user(digest)
-    ok, why = build(upstream, digest, pm, user, digest.split("@")[1], cand, day)
+    ok, why = build(upstream, digest, pm, user, digest.split("@")[1], cand, day, job.python)
     if not ok:                      # a distribution mirror mid-sync (404) or stalled: once more, a minute later
         log(f"{ref}: build failed, once more in {BUILD_RETRY_WAIT} s: {why}")
         sleep(BUILD_RETRY_WAIT)
-        ok, why = build(upstream, digest, pm, user, digest.split("@")[1], cand, day)
+        ok, why = build(upstream, digest, pm, user, digest.split("@")[1], cand, day, job.python)
     if not ok:
         log(f"{ref}: build failed: {why}")
         return 3
-    pkgs, theirs = fingerprint(cand), upstream_fingerprint(digest, pm)
+    pkgs, theirs = fingerprint(cand), upstream_fingerprint(digest, pm, job.python)
     if not (pkgs and theirs):                       # "unknown" would look like a change tonight, and again tomorrow
         job.drop_candidate()
         log(f"{ref}: its package list couldn't be read: not changed")

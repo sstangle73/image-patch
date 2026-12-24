@@ -82,6 +82,7 @@ Add the rest a few at a time, and the ones with databases last.
 |---|---|
 | `containers` | the containers that run it (required) |
 | `layer` | `false`: the publisher's image exactly as it is. The default, `true`, adds the distribution's own updates every night (`apk` or `apt-get upgrade`) |
+| `python` | an app's own Python packages to raise to a fixed version when the image has an older one: `{"pip": "/venv/bin/pip", "packages": {"brotli": "1.2.1"}}`. For a known hole the publisher hasn't rebuilt for: the nightly `apt`/`apk` upgrade can't reach these. Its other packages aren't touched, so check that the app accepts that version. Once the publisher's own copy is as new, nothing is changed |
 | `database` | what to back up before a new release: `{"sqlite": ["/path/on/the/host.db"]}` (the real file: a link is refused), `{"postgres": {"container": "...", "db": "..."}}` or `{"mongo": {"container": "..."}}`. The Postgres and MongoDB logins are read from the usual variables inside the container |
 | `wait` | how long to wait for a release that changes the database, in seconds (1800) |
 | `probes` | checks from outside, per container: `{"url": "...", "expect": "text", "status": [200, 401]}`, `{"cmd": ["..."]}` or `{"container": "an app that uses this one"}` |

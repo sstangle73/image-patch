@@ -140,8 +140,9 @@ class FakeDocker:
             if prog == "sh" and "command -v" in a[-1]:
                 return 0, {"apk": "/sbin/apk\n", "apt": "/usr/bin/apt-get\n"}.get(img["pm"], ""), ""
             if prog == "sh":                              # the package list, as the image has it
-                assert a[-1] == ip.PKG_LIST[img["pm"]] and a[a.index("--user") + 1] == "0", a
-                return 0, img.get("own") or img["pkgs"], ""
+                assert a[-1].startswith(ip.PKG_LIST[img["pm"]]) and a[a.index("--user") + 1] == "0", a
+                py = "pip" in a[-1] and img.get("py")
+                return 0, (img.get("own") or img["pkgs"]) + (f"brotli=={py}\n" if py else ""), ""
             if prog == "cat":
                 return (0, img["pkgs"], "") if img["pkgs"] else (1, "", "No such file")
         if a[0] == "build":
@@ -217,6 +218,9 @@ class FakeDocker:
             self.images.setdefault(iid, dict(parent, repodigests=[], plain=True))
         else:
             pkgs = self.repo_pkgs if parent["pm"] == "apk" else "libc6=2.41\n"
+            want = re.search(r"'brotli==([\d.]+)'", text)
+            if want and parent.get("py"):             # raised if older; listed either way
+                pkgs += f"brotli=={max(want.group(1), parent['py'])}\n"
             iid = h("patched", base, pkgs)
             self.images.setdefault(iid, dict(parent, pkgs=pkgs, repodigests=[]))
         self.images[iid] = dict(self.images[iid], labels=dict(re.findall(r'(io[.\w-]+)="([^"]*)"', text)) or parent.get("labels", {}))
@@ -354,6 +358,64 @@ class Builds(Case):
                             for o in self.out), self.out)
 
 
+class PythonPackages(Case):
+    """An app's own Python packages, which the distribution's upgrade can't reach: raised when older, else untouched."""
+
+    CURRENT = "musl-1.2.5-r1\nbrotli-libs-1.2.1-r0\n"     # FakeDocker's distribution tonight
+    ENTRY = {"containers": ["web1"], "python": {"pip": "/venv/bin/pip", "packages": {"brotli": "1.2.1"}}}
+
+    def app(self, version, py):
+        self.d.images[self.d.upstream(version=version, own=self.CURRENT)]["py"] = py
+
+    def go(self, entry=None, mode="run"):
+        return ip.patch(UP, entry or self.ENTRY, self.state, mode, DAY, sleep=lambda s: None)
+
+    def running(self):
+        return self.d.images[self.d.containers["web1"]["id"]]
+
+    def test_an_old_one_is_raised_on_an_image_already_patched(self):
+        self.app("0", "1.2.0")
+        self.first()                                    # the list doesn't name it yet: nothing for the layer to do
+        self.assertTrue(self.running().get("plain"))
+        self.assertEqual(self.go(), 0)
+        self.assertFalse(self.running().get("plain"))
+        self.assertIn("brotli==1.2.1\n", self.running()["pkgs"])
+        n = len(self.ups())
+        self.assertEqual((self.go(), len(self.ups())), (0, n))      # and the next night restarts nothing
+
+    def test_a_release_with_its_own_fix_runs_as_it_is(self):
+        self.app("0", "1.2.0")
+        self.first()
+        self.go()
+        for version, py in (("2", "1.2.1"), ("3", "1.3.0"), ("4", None)):     # as new, newer, and gone from the image
+            with self.subTest(py=py):
+                self.app(version, py)
+                self.assertEqual(self.go(), 0)
+                self.assertTrue(self.running().get("plain"))
+
+    def test_without_the_key_nothing_about_the_build_changes(self):
+        self.first()
+        self.assertEqual(self.d.last_dockerfile.count("RUN "), 1)
+        self.assertNotIn("pip", self.d.last_dockerfile)
+
+    def test_it_only_installs_what_is_older_and_only_a_wheel(self):
+        run = ip.python_run(self.ENTRY["python"])
+        self.assertLess(run.index("--no-index --no-deps 'brotli>=1.2.1'"), run.index("--only-binary :all: 'brotli==1.2.1'"))
+        self.assertEqual(run.count("--isolated"), 4)
+        self.assertEqual(run.count("\n"), 1)
+
+    def test_a_bad_entry_is_refused(self):
+        good = {"pip": "/venv/bin/pip", "packages": {"brotli": "1.2.1"}}
+        for bad in ({}, {"pip": "/venv/bin/pip"}, dict(good, packages={}), dict(good, pip="pip"), dict(good, pip="/a b/pip"),
+                    dict(good, pip="/pip; id"), dict(good, packages={"brotli": "1.2.1'; id"}), dict(good, extra=1),
+                    dict(good, packages={"brotli\nRUN id": "1"}), dict(good, packages={"brotli": ">=1"}),
+                    dict(good, packages=["brotli"]), dict(good, packages={"brotli": "1.2.1\n"})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ip.Job(UP, dict(self.ENTRY, python=bad), {})
+        with self.assertRaises(ValueError):             # the publisher only, and a layer: one or the other
+            ip.Job(UP, dict(self.ENTRY, layer=False), {})
+
+
 class TheReturn(Case):
     """A patched image goes back to its publisher's once they catch up: when the upgrade changes nothing, patched/ is the
     publisher's own image with labels only, and the layer comes back only when the distribution has a fix their build
@@ -389,7 +451,7 @@ class TheReturn(Case):
     def test_the_same_upstream_catching_up_returns_too(self):
         # A build from before the return existed: its digest and packages unchanged, only the layer has become empty.
         self.d.upstream(version="0", own=self.CURRENT)          # replaces setUp's in the registry
-        with mock.patch.object(ip, "upstream_fingerprint", lambda ref, pm: "another"):
+        with mock.patch.object(ip, "upstream_fingerprint", lambda *a: "another"):
             old = self.first()
         self.state[REF]["current"].pop("plain")
         self.assertEqual(self.night(), 0)
